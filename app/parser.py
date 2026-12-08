@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,10 +30,26 @@ def sport_category(sport: str | None) -> str:
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
-    """TCX/GPX времена — UTC; tcxreader теряет tzinfo, восстанавливаем."""
+    """TCX/GPX времена — UTC; tcxreader теряет tzinfo, восстанавливаем.
+    Aware-значения со смещением (+02:00) приводим к UTC: в SQLite время
+    хранится строкой и сортируется лексикографически."""
     if dt is None:
         return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+# Потолок размера файла тренировки: парсеры (tcxreader, gpxpy) держат весь XML
+# в памяти. Суточный трек с шагом 1 с — порядка 15-30 МБ.
+ACTIVITY_MAX_BYTES = int(os.environ.get("ACTIVITY_MAX_MB", "64")) * 1024 * 1024
+
+
+def _file_hash(path: str) -> str:
+    """SHA-256 кусками — файл целиком в память не читаем."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 from math import asin, cos, radians, sin, sqrt
 
@@ -49,7 +66,7 @@ def _haversine_m(lat1, lon1, lat2, lon2) -> float:
 
 @dataclass
 class Trackpoint:
-    time: datetime
+    time: datetime | None        # в GPX <time> у точки необязателен
     lat: float | None
     lon: float | None
     elevation: float | None
@@ -58,6 +75,7 @@ class Trackpoint:
     cadence: int | None
     speed: float | None          # m/s (from TPX extension if present)
     watts: float | None
+    seg: int = 0                 # номер GPX-сегмента: между сегментами линии нет
 
 
 @dataclass
@@ -102,24 +120,29 @@ def _fill_missing_from_gps(tps: list[Trackpoint]) -> None:
         return
 
     cum = 0.0
-    prev = None
+    prev = None                  # последняя точка с координатами
     for tp in tps:
-        if prev is not None and None not in (tp.lat, tp.lon, prev.lat, prev.lon):
+        if prev is not None and tp.seg != prev.seg:
+            prev = None          # новый <trkseg>: разрыв записи, не отрезок пути
+        has_pos = tp.lat is not None and tp.lon is not None
+        if prev is not None and has_pos:
             step = _haversine_m(prev.lat, prev.lon, tp.lat, tp.lon)
-            dt = (tp.time - prev.time).total_seconds()
-            # ignore GPS jitter jumps (>30 m/s is not a human on foot/bike)
-            if dt > 0 and step / dt < 30:
-                cum += step
-                if tp.speed is None:
-                    tp.speed = round(step / dt, 2)
+            if tp.time is None or prev.time is None:
+                cum += step      # без времени фильтр скачков неприменим
+            else:
+                dt = (tp.time - prev.time).total_seconds()
+                # ignore GPS jitter jumps (>30 m/s is not a human on foot/bike)
+                if dt > 0 and step / dt < 30:
+                    cum += step
+                    if tp.speed is None:
+                        tp.speed = round(step / dt, 2)
         tp.distance = round(cum, 1)
-        prev = tp
+        if has_pos:
+            prev = tp
 
 
 def parse_tcx(path: str) -> Activity:
-    with open(path, "rb") as f:
-        file_hash = hashlib.sha256(f.read()).hexdigest()[:16]
-
+    file_hash = _file_hash(path)
     data = TCXReader().read(path)
 
     laps = []
@@ -137,7 +160,7 @@ def parse_tcx(path: str) -> Activity:
     for tp in data.trackpoints:
         ext = tp.tpx_ext or {}
         tps.append(Trackpoint(
-            time=tp.time,
+            time=_as_utc(tp.time),
             lat=tp.latitude,
             lon=tp.longitude,
             elevation=tp.elevation,
@@ -212,19 +235,27 @@ def parse_gpx(path: str) -> Activity:
     with open(path, "rb") as f:
         raw = f.read()
     file_hash = hashlib.sha256(raw).hexdigest()[:16]
-    gpx = gpxpy.parse(_decode_xml(raw))
+    text = _decode_xml(raw)
+    del raw                                  # не держим две копии файла
+    gpx = gpxpy.parse(text)
+    del text
 
     tps: list[Trackpoint] = []
     sport = "Other"
+    # Все <trk> файла — одна активность, но каждый <trkseg> (и каждый <trk>)
+    # — отдельный кусок записи: расстояние между ними не считаем, на карте не
+    # соединяем (пауза с переездом, выключенный GPS).
+    seg_no = -1
     for track in gpx.tracks:
         if track.type:
             sport = _GPX_SPORT.get(track.type.strip().lower(), track.type)
         elif track.name and sport == "Other":
             sport = track.name
         for seg in track.segments:
+            seg_no += 1
             for p in seg.points:
                 tps.append(Trackpoint(
-                    time=p.time,
+                    time=_as_utc(p.time),
                     lat=p.latitude, lon=p.longitude,
                     elevation=p.elevation,
                     distance=None,             # в GPX нет — восстановим по GPS
@@ -232,25 +263,23 @@ def parse_gpx(path: str) -> Activity:
                     cadence=_gpx_ext_int(p, "cad", "cadence"),
                     speed=None,
                     watts=None,
+                    seg=seg_no,
                 ))
 
     if not tps:
         raise ValueError("GPX has no trackpoints")
-    timed = [t for t in tps if t.time is not None]
+    timed = [t.time for t in tps if t.time is not None]
+    if len(timed) == len(tps):
+        tps.sort(key=lambda t: t.time)       # стабильная: порядок сегментов сохраняется
+    # Если <time> есть не у всех точек — порядок файла (GPX упорядочен по пути):
+    # сортировка по времени выбросила бы точки без него, а с ними — куски маршрута.
+    # Маршрут без времени вовсе (AllTrails и т.п.): дистанция чисто по координатам,
+    # даты/темпа нет — календарную статистику такие записи не трогают.
+    _fill_missing_from_gps(tps)
     if timed:
-        tps = sorted(timed, key=lambda t: t.time)
-        _fill_missing_from_gps(tps)
-        start = _as_utc(tps[0].time)
-        duration = (tps[-1].time - tps[0].time).total_seconds() if len(tps) > 1 else 0.0
+        start = min(timed)
+        duration = (max(timed) - start).total_seconds()
     else:
-        # маршрут без времени (AllTrails и т.п.): дистанция чисто по координатам,
-        # даты/темпа нет — календарную статистику такие записи не трогают
-        cum, prev = 0.0, None
-        for tp in tps:
-            if prev is not None and None not in (tp.lat, tp.lon, prev.lat, prev.lon):
-                cum += _haversine_m(prev.lat, prev.lon, tp.lat, tp.lon)
-            tp.distance = round(cum, 1)
-            prev = tp
         start, duration = None, 0.0
     distance = tps[-1].distance if tps[-1].distance else 0.0
     hrs = [t.hr for t in tps if t.hr]
@@ -285,4 +314,8 @@ def parse_activity(path: str) -> Activity:
     ext = Path(path).suffix.lower()
     if ext not in PARSERS:
         raise ValueError(f"unsupported format: {ext} (supported: {', '.join(PARSERS)})")
+    size = os.path.getsize(path)
+    if size > ACTIVITY_MAX_BYTES:
+        raise ValueError(f"file too large: {size // 1024 // 1024} MB "
+                         f"(max {ACTIVITY_MAX_BYTES // 1024 // 1024} MB)")
     return PARSERS[ext](path)

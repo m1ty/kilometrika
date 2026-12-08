@@ -8,6 +8,14 @@ from datetime import datetime, timezone
 
 from parser import Activity
 
+
+def utc_iso(iso: str) -> str:
+    """ISO-строка -> ISO в UTC (naive считаем UTC)."""
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,7 +54,8 @@ CREATE TABLE IF NOT EXISTS trackpoints (
     hr INTEGER,
     cadence INTEGER,
     speed REAL,
-    watts REAL
+    watts REAL,
+    seg INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tp_act ON trackpoints(activity_id);
 """
@@ -69,6 +78,19 @@ class Store:
                 c.executemany(
                     "UPDATE activities SET category = ? WHERE id = ?",
                     [(sport_category(r["sport"]), r["id"]) for r in rows])
+            tp_cols = [r["name"] for r in c.execute("PRAGMA table_info(trackpoints)")]
+            if "seg" not in tp_cols:
+                c.execute("ALTER TABLE trackpoints ADD COLUMN seg INTEGER NOT NULL DEFAULT 0")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 1:
+                # start_time хранится строкой и сортируется лексикографически:
+                # старые записи со смещением (+02:00) или naive приводим к UTC
+                rows = c.execute("SELECT id, start_time FROM activities "
+                                 "WHERE start_time IS NOT NULL").fetchall()
+                c.executemany(
+                    "UPDATE activities SET start_time = ? WHERE id = ?",
+                    [(utc_iso(r["start_time"]), r["id"]) for r in rows
+                     if utc_iso(r["start_time"]) != r["start_time"]])
+                c.execute("PRAGMA user_version = 1")
 
     @contextmanager
     def _conn(self):
@@ -104,10 +126,10 @@ class Store:
             act_id = cur.lastrowid
             c.executemany(
                 """INSERT INTO trackpoints
-                   (activity_id, time, lat, lon, elevation, distance, hr, cadence, speed, watts)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   (activity_id, time, lat, lon, elevation, distance, hr, cadence, speed, watts, seg)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 [(act_id, tp.time.isoformat() if tp.time else "", tp.lat, tp.lon, tp.elevation,
-                  tp.distance, tp.hr, tp.cadence, tp.speed, tp.watts)
+                  tp.distance, tp.hr, tp.cadence, tp.speed, tp.watts, tp.seg)
                  for tp in act.trackpoints],
             )
         return act_id
@@ -132,9 +154,11 @@ class Store:
         return dict(row) if row else None
 
     def get_trackpoints(self, act_id: int) -> list[dict]:
+        """Порядок вставки = порядок пути (парсер уже упорядочил точки).
+        ORDER BY time ставил точки без времени ("") в начало трека."""
         with self._conn() as c:
             rows = c.execute(
-                "SELECT * FROM trackpoints WHERE activity_id = ? ORDER BY time, rowid",
+                "SELECT * FROM trackpoints WHERE activity_id = ? ORDER BY rowid",
                 (act_id,),
             ).fetchall()
         return [dict(r) for r in rows]

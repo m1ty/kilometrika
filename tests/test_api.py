@@ -412,3 +412,79 @@ def test_same_name_photos_get_distinct_files(client):
         names.append(client.post("/api/activities/1/photos",
                                  files={"file": ("p.png", io.BytesIO(body))}).json()["filename"])
     assert names == ["p.png", "p-1.png"]
+
+
+def test_splits_elevation_split_at_boundary(client):
+    """Равномерный подъём 100 м на отрезке 0..2000 м делится 50/50."""
+    from datetime import datetime, timedelta, timezone
+
+    import main
+    from parser import Activity, Trackpoint
+
+    t0 = datetime(2026, 7, 10, 6, 0, tzinfo=timezone.utc)
+    tps = [Trackpoint(time=t0 + timedelta(seconds=600 * i), lat=None, lon=None,
+                      elevation=100.0 * i, distance=2000.0 * i, hr=None,
+                      cadence=None, speed=None, watts=None) for i in range(2)]
+    act = Activity(file_hash="elev000000000001", sport="Running", category="run",
+                   start_time=t0, duration_s=600, distance_m=2000, calories=None,
+                   hr_avg=None, hr_max=None, ascent_m=None, descent_m=None,
+                   cadence_avg=None, trackpoints=tps)
+    act_id = main.store.save(act, "elev.tcx")
+    s = client.get(f"/api/activities/{act_id}/splits").json()
+    assert [x["elev_gain_m"] for x in s] == [50.0, 50.0]
+
+
+def test_upload_limit_by_actual_bytes(client, monkeypatch):
+    """Лимит считается по прочитанным байтам, а не по Content-Length."""
+    import main
+    monkeypatch.setattr(main, "ACTIVITY_MAX_BYTES", 1000)   # middleware пропустит (+1 МБ)
+    r = _upload(client, "garmin_run.tcx")
+    assert r.status_code == 413
+    assert client.get("/api/activities").json() == []
+
+
+def test_storage_error_is_503_not_parse_error(client, monkeypatch):
+    import sqlite3
+
+    import main
+
+    def locked(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(main.store, "save", locked)
+    r = _upload(client, "garmin_run.tcx")
+    assert r.status_code == 503, r.text
+
+
+def test_inbox_storage_error_keeps_file(client, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    import main
+
+    def locked(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(main.store, "save", locked)
+    f = main.INBOX / "run.tcx"
+    f.write_bytes((FIX / "garmin_run.tcx").read_bytes())
+    stuck, pending = set(), {}
+    asyncio.run(main.scan_inbox(stuck, pending))
+    asyncio.run(main.scan_inbox(stuck, pending))
+    assert f.exists() and not (main.FAILED / "run.tcx").exists()
+    monkeypatch.undo()                       # БД ожила — импорт повторяется
+    monkeypatch.setenv("DATA_DIR", str(main.DATA_DIR))
+    asyncio.run(main.scan_inbox(stuck, pending))
+    asyncio.run(main.scan_inbox(stuck, pending))
+    assert (main.ARCHIVE / "run.tcx").exists()
+    assert len(client.get("/api/activities").json()) == 1
+
+
+def test_activities_ordered_across_timezones(client):
+    def gpx(ts):
+        return ('<?xml version="1.0"?><gpx version="1.1" creator="t" '
+                'xmlns="http://www.topografix.com/GPX/1/1"><trk><name>Run</name><trkseg>'
+                f'<trkpt lat="55.60" lon="37.57"><time>{ts}</time></trkpt>'
+                '</trkseg></trk></gpx>').encode()
+    client.post("/api/upload", files={"file": ("offset.gpx", io.BytesIO(gpx("2026-01-01T00:30:00+02:00")))})
+    client.post("/api/upload", files={"file": ("later.gpx", io.BytesIO(gpx("2025-12-31T23:00:00Z")))})
+    assert [a["filename"] for a in client.get("/api/activities").json()] == \
+        ["later.gpx", "offset.gpx"]

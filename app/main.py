@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from db import Store
-from parser import SUPPORTED_EXTENSIONS, parse_activity
+from parser import ACTIVITY_MAX_BYTES, SUPPORTED_EXTENSIONS, parse_activity
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("kilometrika")
@@ -56,10 +56,21 @@ class DuplicateError(ValueError):
     """Файл уже импортирован — не ошибка парсинга."""
 
 
+class ParseError(Exception):
+    """Файл не читается как тренировка — повторять импорт бессмысленно.
+    Всё остальное (SQLite заблокирована, диск полон) — инфраструктурный сбой:
+    upload отвечает 5xx, файл из инбокса остаётся на месте для повтора."""
+
+
 def ingest_file(path: Path, orig_name: str | None = None) -> dict:
-    """Parse one TCX file, store it, return summary. Raises on failure."""
+    """Parse one TCX/GPX file, store it, return summary. Raises on failure."""
     name = orig_name or path.name
-    act = parse_activity(str(path))
+    try:
+        act = parse_activity(str(path))
+    except (OSError, MemoryError):
+        raise                        # не проблема формата файла
+    except Exception as e:
+        raise ParseError(str(e)) from e
     if store.has_file(act.file_hash):
         raise DuplicateError(f"duplicate: {name} already imported")
     try:
@@ -122,9 +133,14 @@ async def scan_inbox(stuck: set[tuple[str, float]],
             await asyncio.to_thread(ingest_file, f)
         except DuplicateError as e:
             log.warning("%s", e)
-        except Exception as e:
+        except ParseError as e:
             log.error("failed to parse %s: %s", f.name, e)
             dest = FAILED
+        except Exception as e:
+            # БД заблокирована, диск полон и т.п. — файл исправен, оставляем
+            # в инбоксе: после стабилизации (ещё один проход) импорт повторится
+            log.error("cannot import %s, will retry: %s", f.name, e)
+            continue
 
         try:
             await asyncio.to_thread(move_safe, f, dest)
@@ -254,16 +270,33 @@ async def upload(file: UploadFile):
     if not file.filename or not file.filename.lower().endswith(SUPPORTED_EXTENSIONS):
         raise HTTPException(400, f"expected one of: {', '.join(SUPPORTED_EXTENSIONS)}")
     suffix = Path(file.filename).suffix.lower()
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(await file.read())
-        tmp_path = Path(tmp.name)
+    tmp_path: Path | None = None
     try:
+        # кусками и с лимитом по фактически прочитанным байтам: при chunked-
+        # передаче Content-Length нет, и middleware размер не видит
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            size = 0
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > ACTIVITY_MAX_BYTES:
+                    raise HTTPException(
+                        413, f"file too large ({ACTIVITY_MAX_BYTES // 1024 // 1024} MB max)")
+                await asyncio.to_thread(tmp.write, chunk)
         try:
             result = await asyncio.to_thread(ingest_file, tmp_path, file.filename)
         except DuplicateError as e:
             raise HTTPException(409, str(e))
-        except Exception as e:
+        except ParseError as e:
             raise HTTPException(422, f"parse error: {e}")
+        except sqlite3.OperationalError as e:
+            # locked / disk full — временно, клиент может повторить
+            log.error("storage error importing %s: %s", file.filename, e)
+            raise HTTPException(503, f"storage unavailable: {e}",
+                                headers={"Retry-After": "10"})
+        except Exception as e:
+            log.exception("failed to import %s", file.filename)
+            raise HTTPException(500, f"internal error: {e}")
         # активность уже сохранена — проблемы с архивацией не должны ронять запрос
         try:
             move_safe(tmp_path, ARCHIVE, dst_name=Path(file.filename).name)
@@ -271,7 +304,8 @@ async def upload(file: UploadFile):
             log.warning("imported %s but could not archive it: %s", file.filename, e)
         return result
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
 
 
 @app.get("/api/activities")
@@ -334,17 +368,25 @@ def splits(act_id: int, size: float = Query(1000, ge=100, le=100_000)):
     t_cross_prev = pts[0][1]
     gain = 0.0
     for (d0, s0, e0), (d1, s1, e1) in zip(pts, pts[1:]):
-        if e0 is not None and e1 is not None and e1 > e0:
-            gain += e1 - e0
+        has_elev = e0 is not None and e1 is not None
+        e_from = e0              # высота, от которой считаем набор в текущем сплите
         while d1 >= boundary and d1 > d0:
             frac = (boundary - d0) / (d1 - d0)
             t_cross = s0 + (s1 - s0) * frac
+            # высоту на границе интерполируем так же, как время: подъём на
+            # отрезке через границу делится между соседними сплитами
+            if has_elev:
+                e_cross = e0 + (e1 - e0) * frac
+                gain += max(0.0, e_cross - e_from)
+                e_from = e_cross
             out.append({"km": round(boundary / 1000, 1), "dist_m": size,
                         "time_s": round(t_cross - t_cross_prev, 1),
                         "elev_gain_m": round(gain, 1)})
             t_cross_prev = t_cross
             gain = 0.0
             boundary += size
+        if has_elev:
+            gain += max(0.0, e1 - e_from)
     d_last, s_last, _ = pts[-1]
     rem = d_last - (boundary - size)
     if rem > 50:
@@ -409,10 +451,13 @@ async def limit_upload_size(request: Request, call_next):
     лимит внутри add_photo срабатывает лишь после загрузки целиком.
     Здесь отбиваем заведомо огромное тело по Content-Length сразу."""
     if request.method == "POST":
+        # тренировке — свой потолок, медиа — общий (видео до 500 МБ)
+        limit = (ACTIVITY_MAX_BYTES + 1024 * 1024 if request.url.path == "/api/upload"
+                 else _MAX_BODY)
         cl = request.headers.get("content-length", "")
-        if cl.isdigit() and int(cl) > _MAX_BODY:
+        if cl.isdigit() and int(cl) > limit:
             return JSONResponse(
-                {"detail": f"file too large ({_MAX_BODY // 1024 // 1024} MB max)"},
+                {"detail": f"file too large ({limit // 1024 // 1024} MB max)"},
                 status_code=413)
     return await call_next(request)
 

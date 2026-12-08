@@ -386,8 +386,16 @@ document.querySelectorAll(".seg button[data-p]").forEach(b => b.onclick = () => 
 let map = null, trackLayer = null;
 
 function drawTrack(tps, color) {
-  const pts = tps.filter(t => t.lat != null && t.lon != null)
-                 .map(t => [t.lat, t.lon]);
+  // GPX-сегменты (seg) — отдельные линии: между ними пауза/переезд, а не путь
+  const segs = [];
+  let lastSeg;
+  for (const t of tps) {
+    if (t.lat == null || t.lon == null) continue;
+    if (!segs.length || (t.seg ?? 0) !== lastSeg) segs.push([]);
+    segs[segs.length - 1].push([t.lat, t.lon]);
+    lastSeg = t.seg ?? 0;
+  }
+  const pts = segs.flat();
   const el = $("#map");
   if (pts.length < 2) { el.hidden = true; return; }
   el.hidden = false;
@@ -401,7 +409,7 @@ function drawTrack(tps, color) {
   }
   trackLayer?.remove();
   trackLayer = L.layerGroup([
-    L.polyline(pts, { color, weight: 3, opacity: 0.9 }),
+    L.polyline(segs, { color, weight: 3, opacity: 0.9 }),
     L.circleMarker(pts[0], { radius: 6, color: "#7ee08a", fillColor: "#7ee08a",
                              fillOpacity: 1, weight: 2 }).bindTooltip("Старт"),
     L.circleMarker(pts[pts.length - 1], { radius: 6, color: "#e05c5c", fillColor: "#e05c5c",

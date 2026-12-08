@@ -108,6 +108,7 @@ Everything is environment variables:
 |---|---|---|
 | `DATA_DIR` | `/data` | database + inbox/archive/failed root |
 | `WATCH_INTERVAL` | `30` | inbox poll period, seconds |
+| `ACTIVITY_MAX_MB` | `64` | max TCX/GPX file size (upload → 413, inbox → `failed/`) |
 | `MQTT_HOST` | *(empty = off)* | MQTT broker for the Home Assistant bridge |
 | `MQTT_PORT` | `1883` | |
 | `MQTT_USER` / `MQTT_PASS` | *(empty)* | |

@@ -118,3 +118,55 @@ def test_gpx_non_utf8_encoding_and_bom(tmp_path):
     bom = tmp_path / "bom.gpx"
     bom.write_bytes(codecs.BOM_UTF8 + ('<?xml version="1.0" encoding="UTF-8"?>' + body).encode())
     assert parse_activity(str(bom)).category == "run"
+
+
+def _gpx(tmp_path, name, body):
+    p = tmp_path / name
+    p.write_text('<?xml version="1.0"?><gpx version="1.1" creator="t" '
+                 'xmlns="http://www.topografix.com/GPX/1/1">' + body + '</gpx>',
+                 encoding="utf-8")
+    return str(p)
+
+
+def test_gpx_segments_not_joined(tmp_path):
+    """Два сегмента по ~111 м, между ними ~11 км и час паузы: скорость на
+    стыке (~3 м/с) ниже порога скачков, поэтому разрыв обязан давать сегмент."""
+    def seg(lat, hh):
+        return ('<trkseg>'
+                f'<trkpt lat="{lat}" lon="37.57"><time>2026-07-10T{hh}:00:00Z</time></trkpt>'
+                f'<trkpt lat="{lat + 0.001}" lon="37.57"><time>2026-07-10T{hh}:00:40Z</time></trkpt>'
+                '</trkseg>')
+    a = parse_activity(_gpx(tmp_path, "segs.gpx",
+                            f'<trk><name>Run</name>{seg(55.60, "06")}{seg(55.70, "07")}</trk>'))
+    assert 200 < a.distance_m < 250, a.distance_m
+    assert [t.seg for t in a.trackpoints] == [0, 0, 1, 1]
+    assert a.trackpoints[2].speed is None          # на стыке скорости нет
+
+
+def test_gpx_partial_timestamps_keep_points(tmp_path):
+    """<time> у отдельных trkpt необязателен: точка без него остаётся в
+    маршруте (старт -> удалённая точка -> старт = ~222 м)."""
+    a = parse_activity(_gpx(tmp_path, "mixed.gpx", '<trk><name>Run</name><trkseg>'
+        '<trkpt lat="55.600" lon="37.57"><time>2026-07-10T06:00:00Z</time></trkpt>'
+        '<trkpt lat="55.601" lon="37.57"></trkpt>'
+        '<trkpt lat="55.600" lon="37.57"><time>2026-07-10T06:01:00Z</time></trkpt>'
+        '</trkseg></trk>'))
+    assert len(a.trackpoints) == 3
+    assert 200 < a.distance_m < 250, a.distance_m
+    assert a.duration_s == 60
+
+
+def test_gpx_offset_times_normalized_to_utc(tmp_path):
+    a = parse_activity(_gpx(tmp_path, "tz.gpx", '<trk><name>Run</name><trkseg>'
+        '<trkpt lat="55.600" lon="37.57"><time>2026-01-01T00:30:00+02:00</time></trkpt>'
+        '<trkpt lat="55.601" lon="37.57"><time>2026-01-01T00:31:00+02:00</time></trkpt>'
+        '</trkseg></trk>'))
+    assert a.start_time.isoformat() == "2025-12-31T22:30:00+00:00"
+    assert all(t.time.utcoffset().total_seconds() == 0 for t in a.trackpoints)
+
+
+def test_activity_size_limit(tmp_path, monkeypatch):
+    import parser
+    monkeypatch.setattr(parser, "ACTIVITY_MAX_BYTES", 100)
+    with pytest.raises(ValueError, match="too large"):
+        parse_activity(str(FIX / "strava_ride.gpx"))

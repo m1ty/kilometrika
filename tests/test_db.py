@@ -80,3 +80,39 @@ def test_delete_activity_cascades(store, act):
     assert store.get_activity(act_id) is None
     assert store.get_trackpoints(act_id) == []
     assert store.list_photos(act_id) == []
+
+
+def test_migration_normalizes_start_time_and_adds_seg(tmp_path, act):
+    """Старые записи со смещением/naive сортировались строкой не по времени."""
+    db = tmp_path / "old.db"
+    Store(str(db))
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        PRAGMA user_version = 0;
+        INSERT INTO activities (file_hash, filename, start_time)
+        VALUES ('aaa', 'offset.gpx', '2026-01-01T00:30:00+02:00'),
+               ('bbb', 'later.gpx', '2025-12-31T23:00:00+00:00'),
+               ('ccc', 'naive.tcx', '2025-12-31T21:00:00');
+    """)
+    conn.commit(); conn.close()
+    store = Store(str(db))
+    assert [a["filename"] for a in store.list_activities()] == \
+        ["later.gpx", "offset.gpx", "naive.tcx"]
+    assert store.get_activity(1)["start_time"] == "2025-12-31T22:30:00+00:00"
+    act_id = store.save(act, "a.tcx")
+    assert store.get_trackpoints(act_id)[0]["seg"] == 0
+
+
+def test_old_trackpoints_table_gets_seg(tmp_path):
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE trackpoints (activity_id INTEGER NOT NULL, time TEXT NOT NULL,
+            lat REAL, lon REAL, elevation REAL, distance REAL, hr INTEGER,
+            cadence INTEGER, speed REAL, watts REAL);
+    """)
+    conn.commit(); conn.close()
+    Store(str(db))
+    conn = sqlite3.connect(db)
+    assert "seg" in [r[1] for r in conn.execute("PRAGMA table_info(trackpoints)")]
+    conn.close()
